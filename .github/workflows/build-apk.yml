@@ -1,0 +1,434 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/example/floating app/src/main/res/xml app/src/main/res/values
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "FloatingApp"
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.example.floating'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.floating'
+                  minSdk 28
+                  targetSdk 34
+                  versionCode 3
+                  versionName '3.0'
+              }
+          }
+          EOF
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="draw_service_desc">Floating Button drawing service</string>
+          </resources>
+          EOF
+          cat > app/src/main/res/xml/draw_service.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeAllMask"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/draw_service_desc" />
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application android:label="Floating Button" android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".PickActivity" android:exported="false" android:taskAffinity="" android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+                  <service android:name=".FloatService" android:exported="false" android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="floating_button"/>
+                  </service>
+                  <service android:name=".DrawService" android:exported="true" android:label="Floating Button" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/draw_service"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/floating/MainActivity.java <<'EOF'
+          package com.example.floating;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout layout = new LinearLayout(this);
+                  layout.setOrientation(LinearLayout.VERTICAL);
+                  layout.setGravity(Gravity.CENTER);
+
+                  Button on = new Button(this);
+                  on.setText("ON");
+                  on.setOnClickListener(v -> {
+                      if (!Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "Permission din, tarpor abar ON chapun", Toast.LENGTH_LONG).show();
+                          startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:" + getPackageName())));
+                          return;
+                      }
+                      startForegroundService(new Intent(this, FloatService.class));
+                  });
+
+                  Button off = new Button(this);
+                  off.setText("OFF");
+                  off.setOnClickListener(v -> stopService(new Intent(this, FloatService.class)));
+
+                  layout.addView(on);
+                  layout.addView(off);
+                  setContentView(layout);
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/floating/DrawService.java <<'EOF'
+          package com.example.floating;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.Intent;
+          import android.view.accessibility.AccessibilityEvent;
+
+          public class DrawService extends AccessibilityService {
+              static DrawService instance;
+
+              @Override
+              protected void onServiceConnected() {
+                  super.onServiceConnected();
+                  instance = this;
+              }
+
+              @Override
+              public void onAccessibilityEvent(AccessibilityEvent event) { }
+
+              @Override
+              public void onInterrupt() { }
+
+              @Override
+              public boolean onUnbind(Intent intent) {
+                  instance = null;
+                  return super.onUnbind(intent);
+              }
+
+              @Override
+              public void onDestroy() {
+                  instance = null;
+                  super.onDestroy();
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/floating/FloatService.java <<'EOF'
+          package com.example.floating;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.PixelFormat;
+          import android.graphics.RectF;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewConfiguration;
+          import android.view.WindowManager;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class FloatService extends Service {
+              static FloatService instance;
+              private static final int IDLE = 0, READY = 1, DRAWING = 2;
+
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private WindowManager wm;
+              private TextView bubble;
+              private View selector;
+              private int state = IDLE;
+              private int run = 0;
+              private List<int[]> lines;
+              private int imageW, imageH;
+
+              @Override
+              public IBinder onBind(Intent intent) { return null; }
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  instance = this;
+                  NotificationChannel channel = new NotificationChannel("float", "Floating Button",
+                          NotificationManager.IMPORTANCE_LOW);
+                  getSystemService(NotificationManager.class).createNotificationChannel(channel);
+                  startForeground(1, new Notification.Builder(this, "float")
+                          .setContentTitle("Floating button cholche")
+                          .setSmallIcon(android.R.drawable.ic_menu_compass)
+                          .build());
+
+                  wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  bubble = new TextView(this);
+                  bubble.setGravity(Gravity.CENTER);
+                  bubble.setTextColor(Color.WHITE);
+                  setState(IDLE);
+
+                  int size = (int) (60 * getResources().getDisplayMetrics().density);
+                  final WindowManager.LayoutParams p = new WindowManager.LayoutParams(
+                          size, size,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                          PixelFormat.TRANSLUCENT);
+                  p.gravity = Gravity.TOP | Gravity.START;
+                  p.x = 50;
+                  p.y = 300;
+
+                  bubble.setOnTouchListener(new View.OnTouchListener() {
+                      private int startX, startY;
+                      private float touchX, touchY;
+                      private boolean moved;
+
+                      @Override
+                      public boolean onTouch(View v, MotionEvent e) {
+                          int slop = ViewConfiguration.get(FloatService.this).getScaledTouchSlop();
+                          if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                              startX = p.x;
+                              startY = p.y;
+                              touchX = e.getRawX();
+                              touchY = e.getRawY();
+                              moved = false;
+                          } else if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                              if (Math.abs(e.getRawX() - touchX) > slop || Math.abs(e.getRawY() - touchY) > slop) {
+                                  moved = true;
+                              }
+                              if (moved) {
+                                  p.x = startX + (int) (e.getRawX() - touchX);
+                                  p.y = startY + (int) (e.getRawY() - touchY);
+                                  wm.updateViewLayout(bubble, p);
+                              }
+                          } else if (e.getAction() == MotionEvent.ACTION_UP && !moved) {
+                              tapped();
+                          }
+                          return true;
+                      }
+                  });
+                  wm.addView(bubble, p);
+              }
+
+              private void setState(int s) {
+                  state = s;
+                  GradientDrawable circle = new GradientDrawable();
+                  circle.setShape(GradientDrawable.OVAL);
+                  circle.setColor(Color.parseColor(s == IDLE ? "#CC2196F3" : "#CCE53935"));
+                  circle.setStroke(6, Color.WHITE);
+                  bubble.setBackground(circle);
+                  bubble.setText(s == IDLE ? "" : s == READY ? "DRAW" : "STOP");
+              }
+
+              private void tapped() {
+                  if (state == IDLE) {
+                      startActivity(new Intent(this, PickActivity.class)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                  } else if (state == READY) {
+                      if (DrawService.instance == null) {
+                          toast("Accessibility-te Floating Button on korun");
+                          startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                  .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                      } else if (selector == null) {
+                          showSelector();
+                      }
+                  } else {
+                      run++;
+                      setState(IDLE);
+                  }
+              }
+
+              void imageReady(List<int[]> result, int w, int h) {
+                  lines = result;
+                  imageW = w;
+                  imageH = h;
+                  run++;
+                  setState(READY);
+              }
+
+              private void showSelector() {
+                  selector = new Selector(this);
+                  wm.addView(selector, new WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                  | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                          PixelFormat.TRANSLUCENT));
+                  toast("Angul tene akar jayga select korun");
+              }
+
+              private void removeSelector() {
+                  if (selector != null) {
+                      wm.removeView(selector);
+                      selector = null;
+                  }
+              }
+
+              private class Selector extends View {
+                  private final Paint paint = new Paint();
+                  private final RectF box = new RectF(), screen = new RectF();
+
+                  Selector(Context c) { super(c); }
+
+                  @Override
+                  protected void onDraw(Canvas canvas) {
+                      canvas.drawColor(0x55000000);
+                      paint.setStyle(Paint.Style.STROKE);
+                      paint.setStrokeWidth(6);
+                      paint.setColor(Color.RED);
+                      canvas.drawRect(sorted(box), paint);
+                  }
+
+                  @Override
+                  public boolean onTouchEvent(MotionEvent e) {
+                      if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                          box.set(e.getX(), e.getY(), e.getX(), e.getY());
+                          screen.set(e.getRawX(), e.getRawY(), e.getRawX(), e.getRawY());
+                      } else {
+                          box.right = e.getX();
+                          box.bottom = e.getY();
+                          screen.right = e.getRawX();
+                          screen.bottom = e.getRawY();
+                      }
+                      invalidate();
+                      if (e.getAction() == MotionEvent.ACTION_UP) {
+                          RectF area = sorted(screen);
+                          removeSelector();
+                          if (area.width() > 100 && area.height() > 100) startDrawing(area);
+                      }
+                      return true;
+                  }
+
+                  private RectF sorted(RectF r) {
+                      RectF s = new RectF(r);
+                      s.sort();
+                      return s;
+                  }
+              }
+
+              private void startDrawing(RectF area) {
+                  setState(DRAWING);
+                  final int myRun = ++run;
+                  float scale = Math.min(area.width() / imageW, area.height() / imageH);
+                  float left = area.left + (area.width() - imageW * scale) / 2;
+                  float top = area.top + (area.height() - imageH * scale) / 2;
+
+                  // never draw on the button itself, or the app would press STOP
+                  int[] at = new int[2];
+                  bubble.getLocationOnScreen(at);
+                  RectF avoid = new RectF(at[0] - 10, at[1] - 10,
+                          at[0] + bubble.getWidth() + 10, at[1] + bubble.getHeight() + 10);
+
+                  List<Path> paths = new ArrayList<>();
+                  for (int[] line : lines) {
+                      Path path = null;
+                      int count = 0;
+                      for (int i = 0; i < line.length; i += 2) {
+                          float x = Math.max(0, left + line[i] * scale);
+                          float y = Math.max(0, top + line[i + 1] * scale);
+                          if (avoid.contains(x, y)) {
+                              if (count > 1) paths.add(path);
+                              count = 0;
+                              continue;
+                          }
+                          if (count == 0) {
+                              path = new Path();
+                              path.moveTo(x, y);
+                          } else {
+                              path.lineTo(x, y);
+                          }
+                          count++;
+                      }
+                      if (count > 1) paths.add(path);
+                  }
+                  handler.postDelayed(() -> draw(paths, 0, myRun), 600);
+              }
+
+              private void draw(List<Path> paths, int index, int myRun) {
+                  if (myRun != run) return;
+                  if (index >= paths.size() || DrawService.instance == null) {
+                      toast("Aka shesh");
+                      setState(IDLE);
+                      return;
+                  }
+                  android.graphics.PathMeasure measure = new android.graphics.PathMeasure(paths.get(index), false);
+                  long time = Math.min(1500, 60 + (long) (measure.getLength() * 1.5f));
+                  GestureDescription gesture = new GestureDescription.Builder()
+                          .addStroke(new GestureDescription.StrokeDescription(paths.get(index), 0, time))
+                          .build();
+                  boolean sent = DrawService.instance.dispatchGesture(gesture,
+                          new AccessibilityService.GestureResultCallback() {
+                              @Override
+                              public void onCompleted(GestureDescription g) {
+                                  handler.postDelayed(() -> draw(paths, index + 1, myRun), 30);
+                              }
+
+                              @Override
+                              public void onCancelled(GestureDescription g) {
+                                  // the user touched the screen, so stop
+                                  handler.postDelayed(() -> {
+                                      if (myRun == run) {
+                                          run++;
+                                          setState(IDLE);
+                                      }
+                                  }, 800);
+                              }
+                          }, null);
+                  if (!sent) setState(IDLE);
+              }
+
+              private void toast(String text) {
+                  Toast.mak
